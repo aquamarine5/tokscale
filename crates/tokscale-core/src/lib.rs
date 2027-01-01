@@ -6200,7 +6200,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
 
     let (workbuddy_detailed_paths, workbuddy_fallback_paths) =
         partition_workbuddy_paths(scan_result.get(ClientId::WorkBuddy));
-    let workbuddy_detailed_outcomes: Vec<CachedParseOutcome> = workbuddy_detailed_paths
+    let mut workbuddy_detailed_outcomes: Vec<CachedParseOutcome> = workbuddy_detailed_paths
         .par_iter()
         .map(|path| {
             let mut outcome = load_or_parse_source(
@@ -6214,7 +6214,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             outcome
         })
         .collect();
-    let workbuddy_fallback_outcomes: Vec<CachedParseOutcome> = workbuddy_fallback_paths
+    let mut workbuddy_fallback_outcomes: Vec<CachedParseOutcome> = workbuddy_fallback_paths
         .par_iter()
         .map(|path| {
             let mut outcome = load_or_parse_sqlite_source(
@@ -6228,6 +6228,19 @@ fn parse_all_messages_streaming<S: MessageSink>(
             outcome
         })
         .collect();
+    // Titles live in `workbuddy.db`, which every session under its directory
+    // shares, so they are applied here instead of being fingerprinted; see
+    // `sessions::workbuddy::apply_session_titles`.
+    sessions::workbuddy::apply_session_titles(
+        workbuddy_fallback_paths
+            .iter()
+            .zip(&mut workbuddy_fallback_outcomes)
+            .map(|(path, outcome)| ((*path).as_path(), outcome.messages.as_mut_slice())),
+        workbuddy_detailed_paths
+            .iter()
+            .zip(&mut workbuddy_detailed_outcomes)
+            .map(|(path, outcome)| ((*path).as_path(), outcome.messages.as_mut_slice())),
+    );
     let mut workbuddy_detailed_messages = Vec::new();
     for outcome in workbuddy_detailed_outcomes {
         workbuddy_detailed_messages.extend(outcome.messages);
@@ -14921,6 +14934,69 @@ mod tests {
         let merged = super::merge_workbuddy_messages(Vec::new(), fallback);
 
         assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn workbuddy_titles_follow_the_database_without_invalidating_the_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = redirect_cache_home(home.path());
+        let root = home.path().join(".workbuddy");
+        std::fs::create_dir_all(root.join("projects/project-a")).unwrap();
+        std::fs::write(
+            root.join("projects/project-a/session-1.jsonl"),
+            r#"{"id":"a","timestamp":1780000000100,"type":"function_call","sessionId":"session-1","cwd":"/Users/alice/project","providerData":{"requestModelId":"glm-5.2","messageId":"a","rawUsage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}}"#,
+        )
+        .unwrap();
+        let db_path = root.join("workbuddy.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                cwd TEXT,
+                model TEXT,
+                title TEXT,
+                custom_title TEXT
+            );
+            INSERT INTO sessions (id, title) VALUES ('session-1', 'Generated title');
+            "#,
+        )
+        .unwrap();
+        let scan = || {
+            parse_all_messages_with_pricing(
+                home.path().to_str().unwrap(),
+                &["workbuddy".to_string()],
+                None,
+            )
+        };
+
+        let first = scan();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].session_title.as_deref(), Some("Generated title"));
+
+        // A rename edits only the database; the cached transcript is reused.
+        conn.execute(
+            "UPDATE sessions SET custom_title = 'Renamed by the user' WHERE id = 'session-1'",
+            [],
+        )
+        .unwrap();
+        let renamed = scan();
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].dedup_key, first[0].dedup_key);
+        assert_eq!(
+            renamed[0].session_title.as_deref(),
+            Some("Renamed by the user")
+        );
+
+        conn.execute(
+            "UPDATE sessions SET custom_title = NULL, title = '' WHERE id = 'session-1'",
+            [],
+        )
+        .unwrap();
+        let cleared = scan();
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(cleared[0].dedup_key, first[0].dedup_key);
+        assert!(cleared[0].session_title.is_none());
     }
 
     #[allow(clippy::too_many_arguments)]
